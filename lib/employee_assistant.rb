@@ -194,5 +194,229 @@ class EmployeeAssistant
     messages
   end
 
+  def chat(conversation_id:, user_input:)
+    conversation = @conversation_repository.find(conversation_id)
+
+    raise "Conversation not found" unless conversation
+
+    messages = load_conversation_messages(conversation_id)
+
+    # Add and persist user message
+    messages << {
+      role: "user",
+      content: user_input
+    }
+
+    @message_repository.create(
+      conversation_id: conversation_id,
+      role: "user",
+      content: user_input
+    )
+
+    @message_repository.touch_conversation(conversation_id)
+
+    # Generate a title from the first user message
+    if conversation["title"] == "New conversation"
+      title = user_input.length > 60 ? "#{user_input[0, 57]}..." : user_input
+
+      @conversation_repository.update_title(conversation_id, title)
+    end
+
+    # Run the agent loop
+    run_agent(messages, conversation_id)
+  end
+
+def run_agent(messages, conversation_id)
+  max_tool_rounds = 5
+  round = 0
+
+  loop do
+    round += 1
+
+    raise "Maximum tool-calling rounds exceeded." if round > max_tool_rounds
+
+    context_messages = @context_builder.build(
+      messages,
+      tools: @ollama_tools
+    )
+
+    assistant_message = @ollama.chat(
+      messages: context_messages,
+      tools: @ollama_tools
+    )
+
+    tool_calls = assistant_message["tool_calls"] || []
+
+    # No more tool calls: return final response
+    if tool_calls.empty?
+      content = assistant_message["content"].to_s.strip
+
+      raise "Ollama returned an empty response." if content.empty?
+
+      messages << assistant_message
+
+      @message_repository.create(
+        conversation_id: conversation_id,
+        role: "assistant",
+        content: content,
+        tool_calls: assistant_message["tool_calls"]
+      )
+
+      @message_repository.touch_conversation(conversation_id)
+
+      return content
+    end
+
+    # Preserve assistant tool-call message
+    messages << assistant_message
+
+    @message_repository.create(
+      conversation_id: conversation_id,
+      role: "assistant",
+      content: assistant_message["content"],
+      tool_calls: assistant_message["tool_calls"]
+    )
+
+    @message_repository.touch_conversation(conversation_id)
+
+    # Execute requested tools
+    tool_calls.each do |tool_call|
+      function = tool_call.fetch("function")
+
+      tool_name = function.fetch("name")
+      arguments = function["arguments"] || {}
+
+      prompt_context = nil
+
+      begin
+        tool_output =
+          if tool_name == "read_employee_profile"
+
+            @resource_executor.execute(tool_name, arguments)
+
+          elsif tool_name.start_with?("get_prompt_")
+
+            # 1. Retrieve MCP prompt
+            prompt_messages = @prompt_executor.execute(
+              tool_name,
+              arguments
+            )
+
+            department = arguments.fetch("department")
+
+            prompt_instructions = prompt_messages.map do |message|
+              message[:content] || message["content"]
+            end.compact.join("\n")
+
+            # 2. Fetch employee data
+            search_result = @executor.execute(
+              "search_employees_tool",
+              {
+                "department" => department,
+                "limit" => 50
+              }
+            )
+
+            employee_data = JSON.parse(search_result)
+
+            # 3. Execute additional operation for department overview
+            case tool_name
+            when "get_prompt_department_employee_report"
+
+              prompt_context = {
+                department: department,
+                instructions: prompt_instructions,
+                employee_search: employee_data
+              }
+
+            when "get_prompt_department_overview"
+
+              count_result = @executor.execute(
+                "employee_count_tool",
+                {
+                  "department" => department
+                }
+              )
+
+              count_data = JSON.parse(count_result)
+
+              prompt_context = {
+                department: department,
+                instructions: prompt_instructions,
+                employee_search: employee_data,
+                employee_count: count_data
+              }
+
+            else
+              raise "Unsupported MCP prompt: #{tool_name}"
+            end
+
+            "MCP prompt retrieved and required employee data successfully fetched."
+
+          else
+
+            @executor.execute(tool_name, arguments)
+
+          end
+
+      rescue StandardError => e
+        warn "Tool execution error: #{e.class}: #{e.message}"
+        tool_output = "Execution failed: #{e.message}"
+      end
+
+      # Append tool result to conversation
+      tool_message = {
+        role: "tool",
+        tool_name: tool_name,
+        content: tool_output
+      }
+
+      messages << tool_message
+
+      @message_repository.create(
+        conversation_id: conversation_id,
+        role: "tool",
+        tool_name: tool_name,
+        content: tool_output
+      )
+
+      @message_repository.touch_conversation(conversation_id)
+
+      # Add prompt-specific verified data
+      if prompt_context
+        messages << {
+          role: "system",
+          content: <<~CONTEXT
+            MCP PROMPT EXECUTION CONTEXT:
+
+            The requested MCP prompt has been retrieved.
+            The required employee data has been fetched directly
+            from the Rails MCP server.
+
+            Follow the prompt instructions below.
+
+            IMPORTANT DATA RULES:
+            - Use only the employee records supplied below.
+            - Do not invent names, emails or designations.
+            - The employee count must match the actual search result.
+            - A null designation means the designation is not provided.
+            - Display missing designations as "Not provided".
+            - Do not claim information that is absent from the data.
+
+            VERIFIED DATA:
+            #{JSON.pretty_generate(prompt_context)}
+
+            REPORT FORMATTING:
+            - Present employees in a Markdown table.
+            - Include Name, Designation and Email columns.
+            - For null or missing designations, display "Not provided".
+            - Do not describe null values as filled or available.
+          CONTEXT
+        }
+      end
+    end
+  end
+end
+
 
 end
